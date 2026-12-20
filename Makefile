@@ -1,0 +1,29 @@
+PREFIX  ?= /usr
+SYSCONF ?= /etc
+LIBS     = libcurl gpgme sqlite3 libgcrypt libarchive
+
+VERSION  = $(shell sed -n 's/^\#define LOAF_VERSION "\(.*\)"/\1/p' src/loaf.h)
+
+CFLAGS  ?= -O2 -g -Wall -Wextra
+override CFLAGS += -std=c11 $(shell pkg-config --cflags $(LIBS))
+LDLIBS  += $(shell pkg-config --libs $(LIBS))
+
+SRC = $(wildcard src/*.c)
+OBJ = $(SRC:.c=.o)
+
+loaf: $(OBJ)
+	$(CC) $(LDFLAGS) -o $@ $(OBJ) $(LDLIBS)
+
+$(OBJ): src/loaf.h
+
+install: loaf
+	install -Dm755 loaf $(DESTDIR)$(PREFIX)/bin/loaf
+	install -Dm644 etc/loaf.conf $(DESTDIR)$(SYSCONF)/loaf/loaf.conf.new
+
+dist:
+	git archive --prefix=loaf-$(VERSION)/ -o loaf-$(VERSION).tar.gz HEAD
+
+clean:
+	rm -f loaf $(OBJ) loaf-*.tar.gz
+
+.PHONY: install dist clean

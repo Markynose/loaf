@@ -1,0 +1,717 @@
+#include "loaf.h"
+
+#include <fnmatch.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+struct cand {
+	char *repo, *url, *file, *loc, *ver, *build, *fpr, *name, *req, *dl, *md5, *have, *newbuild;
+	int type, priority, gpg, readme, repack;
+	long long csize;
+};
+
+static char *col(sqlite3_stmt *st, int i)
+{
+	const unsigned char *s = sqlite3_column_text(st, i);
+
+	return s ? xstrdup((const char *)s) : NULL;
+}
+
+static int find(sqlite3 *db, struct conf *c, const char *name, const char *repo, struct cand **out)
+{
+	sqlite3_stmt *st = db_prep(db, "SELECT r.name, r.url, p.file, p.location, p.version, p.build, r.fpr, r.type,"
+				       " r.priority, p.csize, p.requires, p.download, p.md5, p.arch"
+				       " FROM pkg p JOIN repo r ON r.id = p.repo"
+				       " WHERE p.name = ?1 AND (?2 IS NULL OR r.name = ?2)"
+				       " ORDER BY r.priority DESC, r.name");
+	struct cand *v = NULL;
+	int n = 0;
+
+	sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
+	if (repo)
+		sqlite3_bind_text(st, 2, repo, -1, SQLITE_STATIC);
+	while (sqlite3_step(st) == SQLITE_ROW) {
+		struct repo *r;
+		struct cand *x;
+
+		v = xrealloc(v, (n + 1) * sizeof *v);
+		x = &v[n++];
+		x->repo = col(st, 0);
+		x->url = col(st, 1);
+		x->file = col(st, 2);
+		x->loc = col(st, 3);
+		x->ver = col(st, 4);
+		x->build = col(st, 5);
+		x->fpr = col(st, 6);
+		x->type = sqlite3_column_int(st, 7);
+		x->priority = sqlite3_column_int(st, 8);
+		x->csize = sqlite3_column_int64(st, 9);
+		x->req = col(st, 10);
+		x->dl = col(st, 11);
+		x->md5 = col(st, 12);
+		x->name = xstrdup(name);
+		x->readme = 0;
+		x->repack = 0;
+		x->have = x->newbuild = NULL;
+		if (x->type == REPO_SBO && x->loc) {
+			char *sl = strrchr(x->loc, '/');
+
+			x->repack = sbo_repack(name, (const char *)sqlite3_column_text(st, 13), x->dl);
+			x->file = xasprintf("%s.tar.gz", name);
+			x->loc = sl ? xasprintf("%.*s", (int)(sl - x->loc), x->loc) : xstrdup(".");
+		}
+		r = conf_repo(c, x->repo);
+		x->gpg = !r || r->gpg;
+		if (r && !r->enabled)
+			n--;
+	}
+	sqlite3_finalize(st);
+	*out = v;
+	return n;
+}
+
+static const char *tag_of(const char *build)
+{
+	while (build && *build >= '0' && *build <= '9')
+		build++;
+	return build ? build : "";
+}
+
+static int choose(const char *name, struct cand *v, int n, int yes)
+{
+	char buf[16];
+	int pick;
+
+	if (n == 1 || yes)
+		return 0;
+	ui_perm("  %s%s%s is in %d repos:", BOLD, name, RST, n);
+	for (int i = 0; i < n; i++)
+		ui_perm("    %d  %-12s %-14s %s", i + 1, v[i].repo, v[i].ver ? v[i].ver : "",
+			v[i].type == REPO_SBO ? "build" : "binary");
+	if (ui_ask("which one? [1]", buf, sizeof buf) < 0)
+		return -1;
+	pick = *buf ? atoi(buf) : 1;
+	if (pick < 1 || pick > n)
+		die("thats not one of the %d", n);
+	return pick - 1;
+}
+
+static void fetch_verify(struct conf *c, struct cand **v, int n, char **paths)
+{
+	struct fetch *f = xmalloc(2 * n * sizeof *f);
+	int nf = 0, i;
+
+	memset(f, 0, 2 * n * sizeof *f);
+	for (i = 0; i < n; i++) {
+		char *rel = xasprintf("%s/%s", v[i]->loc + (strncmp(v[i]->loc, "./", 2) ? 0 : 2), v[i]->file);
+		char *dest = xasprintf("%s/packages/%s/%s", c->cache, v[i]->repo, v[i]->file);
+
+		paths[i] = dest;
+		f[nf].url = xasprintf("%s%s", v[i]->url, rel);
+		f[nf].dest = dest;
+		f[nf].label = v[i]->file;
+		f[nf].conditional = 1;
+		nf++;
+		if (v[i]->gpg) {
+			f[nf].url = xasprintf("%s%s.asc", v[i]->url, rel);
+			f[nf].dest = xasprintf("%s.asc", dest);
+			f[nf].label = xasprintf("%s.asc", v[i]->file);
+			f[nf].conditional = 1;
+			nf++;
+		}
+		free(rel);
+	}
+	if (fetch_run(f, nf, 4) < 0) {
+		for (i = 0; i < nf; i++)
+			fetch_discard(&f[i]);
+		ui_perm("  %s^C%s stopped, nothing installed", BOLD, RST);
+		exit(130);
+	}
+	for (i = 0; i < nf; i++)
+		fetch_commit(&f[i]);
+
+	gpg_init_home(c->gnupg);
+	for (i = 0, nf = 0; i < n; i++) {
+		char *sums = xasprintf("%s/repos/%s/CHECKSUMS.md5", c->cache, v[i]->repo);
+		char *rel = xasprintf("%s/%s", v[i]->loc, v[i]->file), want[33], got[33], err[512];
+		int ok = f[nf].status != FETCH_FAIL;
+
+		ui_status("checking %s", v[i]->file);
+		if (ok && (checksums_lookup(sums, rel, want) < 0 || md5_file(paths[i], got) < 0 || strcmp(want, got))) {
+			ui_perm("  %s! %s doesnt match the repos CHECKSUMS.md5, not installing it%s", RED, v[i]->file, RST);
+			ok = 0;
+		}
+		nf++;
+		if (v[i]->gpg) {
+			if (ok && f[nf].status == FETCH_FAIL) {
+				ui_perm("  %s! %s has no signature file, not installing it%s", RED, v[i]->file, RST);
+				ok = 0;
+			} else if (ok && (!v[i]->fpr || gpg_verify(c->gnupg, f[nf].dest, paths[i], v[i]->fpr, err, sizeof err))) {
+				ui_perm("  %s! %s: SIGNATURE CHECK FAILED: %s%s", RED, v[i]->file, v[i]->fpr ? err : "no pinned key", RST);
+				ok = 0;
+			}
+			nf++;
+		}
+		if (!ok) {
+			unlink(paths[i]);
+			free(paths[i]);
+			paths[i] = NULL;
+		}
+		free(sums);
+		free(rel);
+	}
+	free(f);
+}
+
+struct plan {
+	struct cand **pick;
+	int n;
+};
+
+static int planned(struct plan *p, const char *name)
+{
+	for (int i = 0; i < p->n; i++)
+		if (!strcmp(p->pick[i]->name, name))
+			return 1;
+	return 0;
+}
+
+static void plan_add(struct plan *p, struct cand *x)
+{
+	p->pick = xrealloc(p->pick, (p->n + 1) * sizeof *p->pick);
+	p->pick[p->n++] = x;
+}
+
+static struct cand **g_pend;
+static int g_npend;
+
+// REQUIRES first, depth first, so everything is installed before whatever builds against it
+static void plan_sbo(sqlite3 *db, struct conf *c, struct inst *in, int ni, struct plan *p, struct cand *x, int depth)
+{
+	char *req = xstrdup(x->req ? x->req : ""), *save, *tok;
+
+	if (depth > 64)
+		die("%s: REQUIRES goes in circles", x->name);
+	if (x->dl && !strcmp(x->dl, "UNSUPPORTED"))
+		die("%s doesnt build on this arch, SBo says UNSUPPORTED", x->name);
+	for (tok = strtok_r(req, " \t", &save); tok; tok = strtok_r(NULL, " \t", &save)) {
+		struct cand *v;
+
+		if (!strcmp(tok, "%README%")) {
+			x->readme = 1;
+			continue;
+		}
+		if (planned(p, tok))
+			continue;
+		if (installed_find(in, ni, tok)) {
+			for (int k = 0; k < g_npend; k++)
+				if (!strcmp(g_pend[k]->name, tok))
+					plan_sbo(db, c, in, ni, p, g_pend[k], depth + 1);
+			continue;
+		}
+		if (!find(db, c, tok, NULL, &v))
+			die("%s needs %s, and no repo has it", x->name, tok);
+		if (v[0].type == REPO_SBO)
+			plan_sbo(db, c, in, ni, p, &v[0], depth + 1);
+		else if (!planned(p, tok))
+			plan_add(p, &v[0]);
+	}
+	free(req);
+	if (!planned(p, x->name))
+		plan_add(p, x);
+}
+
+static sqlite3 *index_db(struct conf *c)
+{
+	if (!c->db)
+		die("installing by name needs the repos from a config. see %s", DEFAULT_CONF);
+	return db_open(c->db, 0);
+}
+
+int repo_for_install(struct conf *c, const char *root, char **names, int n, int yes, int dry, char ***files,
+		     char ***repos, struct sbo ***builds)
+{
+	sqlite3 *db = index_db(c);
+	struct plan p = { 0 };
+	struct inst *in, *have;
+	int ni = installed_load(root ? root : "", &in), nb = 0, nbin = 0;
+
+	*builds = NULL;
+	for (int i = 0; i < n; i++) {
+		char *slash = strchr(names[i], '/'), *repo = slash ? xasprintf("%.*s", (int)(slash - names[i]), names[i]) : NULL;
+		const char *name = slash ? slash + 1 : names[i];
+		struct cand *v;
+		int nv = find(db, c, name, repo, &v), k;
+
+		if (!nv)
+			die("no package called %s%s%s, typo o algo? try `loaf search %s`", name, repo ? " in " : "", repo ? repo : "", name);
+		if ((have = installed_find(in, ni, name))) {
+			char *from = repo_origin(c, root, name);
+
+			if (repo && (!from || strcmp(from, repo)))
+				ui_perm("  = %s is installed%s%s. %sloaf upgrade %s/%s%s switches it", have->full,
+					from ? " from " : "", from ? from : "", BOLD, repo, name, RST);
+			else
+				ui_perm("  = %s  %salready installed%s%s%s", have->full, DIM, from ? " from " : "",
+					from ? from : "", RST);
+			free(from);
+			free(repo);
+			continue;
+		}
+		if ((k = choose(name, v, nv, yes)) < 0)
+			exit(130);
+		if (v[k].type == REPO_SBO)
+			plan_sbo(db, c, in, ni, &p, &v[k], 0);
+		else if (!planned(&p, name))
+			plan_add(&p, &v[k]);
+		free(repo);
+	}
+	sqlite3_close(db);
+	for (int i = 0; i < p.n; i++)
+		nb += p.pick[i]->type == REPO_SBO;
+	if (nb || dry) {
+		for (int i = 0; i < p.n; i++) {
+			struct cand *x = p.pick[i];
+
+			if (x->type == REPO_SBO)
+				ui_perm("  %s %s-%s  %sfrom %s%s%s", x->repack ? (dry ? "would repack" : "repack ")
+									      : (dry ? "would build" : "build  "),
+					x->name, x->ver, DIM, x->repo, x->repack ? ", a prebuilt binary" : "", RST);
+			else
+				ui_perm("  %s %s-%s-%s  %sfrom %s, %s%s", dry ? "would install" : "install", x->name,
+					x->ver, x->build, DIM, x->repo, ui_size(x->csize * 1024.0), RST);
+		}
+		for (int i = 0; i < p.n; i++)
+			if (p.pick[i]->readme)
+				ui_perm("  %s!%s %s's README has more deps or options, %sloaf info %s%s", YEL, RST,
+					p.pick[i]->name, BOLD, p.pick[i]->name, RST);
+	}
+	if (dry) {
+		*files = NULL;
+		return 0;
+	}
+	if (nb && !yes && !ui_confirm(p.n > nb ? "build and install?" : "build?", 1)) {
+		ui_perm("  say less, nothing changed");
+		exit(1);
+	}
+	{
+		struct cand **bin = xmalloc((p.n + 1) * sizeof *bin), **src = xmalloc((p.n + 1) * sizeof *src);
+		char **gotb, **gots;
+		int ns = 0;
+
+		for (int i = 0; i < p.n; i++) {
+			if (p.pick[i]->type == REPO_SBO)
+				src[ns++] = p.pick[i];
+			else
+				bin[nbin++] = p.pick[i];
+		}
+		gotb = xmalloc((nbin + 1) * sizeof *gotb);
+		gots = xmalloc((ns + 1) * sizeof *gots);
+		if (nbin)
+			fetch_verify(c, bin, nbin, gotb);
+		if (ns)
+			fetch_verify(c, src, ns, gots);
+		*files = xmalloc(p.n * sizeof **files);
+		*repos = xmalloc(p.n * sizeof **repos);
+		*builds = xmalloc(p.n * sizeof **builds);
+		for (int i = 0, b = 0, sb = 0; i < p.n; i++) {
+			struct cand *x = p.pick[i];
+
+			(*repos)[i] = x->repo;
+			(*files)[i] = NULL;
+			(*builds)[i] = NULL;
+			if (x->type != REPO_SBO) {
+				(*files)[i] = gotb[b++];
+			} else if (gots[sb++]) {
+				struct sbo *s = xmalloc(sizeof *s);
+
+				s->name = x->name;
+				s->version = x->ver;
+				s->tarball = gots[sb - 1];
+				s->download = x->dl;
+				s->md5 = x->md5;
+				(*builds)[i] = s;
+			}
+		}
+		free(bin), free(src), free(gotb), free(gots);
+	}
+	return p.n;
+}
+
+static void changelog_entry(struct conf *c, const char *repo, const char *file)
+{
+	static char *text, *for_repo;
+	char *needle, *p;
+	int lines = 0;
+
+	if (!for_repo || strcmp(for_repo, repo)) {
+		char *path = xasprintf("%s/repos/%s/ChangeLog.txt", c->cache, repo);
+
+		free(text), free(for_repo);
+		text = slurp_file(path);
+		for_repo = xstrdup(repo);
+		free(path);
+	}
+	if (!text)
+		return;
+	needle = xasprintf("/%s:", file);
+	p = strstr(text, needle);
+	free(needle);
+	if (!p)
+		return;
+	p += strlen(file) + 2;
+	while (*p == ' ')
+		p++;
+	int sec = 0;
+	for (char *q = p;;) {
+		char *nl = strchr(q, '\n');
+		char *hit = strstr(q, "Security fix");
+
+		if (hit && (!nl || hit < nl))
+			sec = 1;
+		if (!nl || strncmp(nl + 1, "  ", 2))
+			break;
+		q = nl + 1;
+	}
+	for (;;) {
+		char *nl = strchr(p, '\n');
+		int len = nl ? (int)(nl - p) : (int)strlen(p);
+
+		if (len && lines < 4)
+			ui_perm("        %s%.*s%s%s", sec && !lines ? RED : DIM, len, p, sec && !lines ? "  (security fix)" : "",
+				RST);
+		lines++;
+		if (!nl || strncmp(nl + 1, "  ", 2))
+			break;
+		p = nl + 1;
+		while (*p == ' ')
+			p++;
+	}
+	if (lines > 4)
+		ui_perm("        %s...%s", DIM, RST);
+}
+
+static int ignored(struct conf *c, const char *name)
+{
+	for (int i = 0; i < c->nignore; i++)
+		if (!fnmatch(c->ignore[i], name, 0))
+			return 1;
+	return 0;
+}
+
+static char *build_number(const char *build)
+{
+	size_t n = strspn(build ? build : "", "0123456789");
+
+	return xasprintf("%.*s", (int)n, build ? build : "");
+}
+
+static void fetch_split(struct conf *c, struct cand **v, int n, char **bin, char **src)
+{
+	struct cand **b = xmalloc((n + 1) * sizeof *b), **s = xmalloc((n + 1) * sizeof *s);
+	char **gb = xmalloc((n + 1) * sizeof *gb), **gs = xmalloc((n + 1) * sizeof *gs);
+	int nb = 0, ns = 0;
+
+	for (int i = 0; i < n; i++) {
+		if (v[i]->type == REPO_SBO)
+			s[ns++] = v[i];
+		else
+			b[nb++] = v[i];
+	}
+	if (nb)
+		fetch_verify(c, b, nb, gb);
+	if (ns)
+		fetch_verify(c, s, ns, gs);
+	for (int i = 0, ib = 0, is = 0; i < n; i++) {
+		if (v[i]->type == REPO_SBO)
+			bin[i] = NULL, src[i] = gs[is++];
+		else
+			bin[i] = gb[ib++], src[i] = NULL;
+	}
+	free(b), free(s), free(gb), free(gs);
+}
+
+// slackpkg's rule: a different build is an upgrade, not only a newer one
+int repo_for_upgrade(struct conf *c, const char *root, char **names, int n, int yes, int dry, int rebuild,
+		     char ***files, char ***repos, struct sbo ***builds)
+{
+	sqlite3 *db = index_db(c);
+	struct inst *in;
+	struct cand **pick = NULL, **chk = NULL;
+	struct plan p = { 0 };
+	int ni = installed_load(root ? root : "", &in), np = 0, nchk = 0, skipped = 0, nall;
+	long long total = 0;
+
+	*repos = NULL;
+	*builds = NULL;
+	g_pend = NULL;
+	g_npend = 0;
+	for (int i = 0; i < ni; i++) {
+		struct cand *v, *best = NULL;
+		const char *forced = NULL;
+		int nv, want = !n;
+
+		for (int k = 0; k < n && !want; k++) {
+			const char *sl = strchr(names[k], '/'), *nm = sl ? sl + 1 : names[k];
+
+			if ((want = !strcmp(nm, in[i].name)) && sl)
+				forced = xasprintf("%.*s", (int)(sl - names[k]), names[k]);
+		}
+		if (!want)
+			continue;
+		if (ignored(c, in[i].name)) {
+			if (!n) {
+				skipped++;
+				continue;
+			}
+			ui_perm("  %s!%s %s is on the ignore list, upgrading it anyway since you named it", YEL, RST, in[i].name);
+		}
+		nv = find(db, c, in[i].name, forced, &v);
+		if (forced && !nv)
+			die("theres no %s in %s", in[i].name, forced);
+		if (forced && v[0].type != REPO_SBO)
+			best = &v[0];
+		if (rebuild && strcmp(tag_of(in[i].build), "_SBo") && !(forced && v[0].type == REPO_SBO)) {
+			ui_perm("  %s!%s %s isnt from SBo, nothing to rebuild", YEL, RST, in[i].full);
+			continue;
+		}
+		if (forced ? v[0].type == REPO_SBO : !strcmp(tag_of(in[i].build), "_SBo")) {
+			int onsbo = 0;
+
+			for (int k = 0; k < nv && !onsbo; k++)
+				onsbo = v[k].type == REPO_SBO;
+			if (!onsbo && n)
+				ui_perm("  %s!%s %s isnt on SBo anymore, theres nothing to build it from", YEL, RST, in[i].full);
+			for (int k = 0; k < nv; k++) {
+				struct cand *x = &v[k];
+
+				if (x->type != REPO_SBO)
+					continue;
+				x->have = in[i].full;
+				if (rebuild || !x->ver || strcmp(x->ver, in[i].version) || strcmp(tag_of(in[i].build), "_SBo")) {
+					g_pend = xrealloc(g_pend, (g_npend + 1) * sizeof *g_pend);
+					g_pend[g_npend++] = x;
+				} else {
+					chk = xrealloc(chk, (nchk + 1) * sizeof *chk);
+					chk[nchk++] = x;
+				}
+				break;
+			}
+			continue;
+		}
+		for (int k = 0; k < nv && !best && !forced; k++)
+			if (v[k].type != REPO_SBO && v[k].build && !strcmp(tag_of(v[k].build), tag_of(in[i].build)))
+				best = &v[k];
+		if (!best) {
+			if (n)
+				ui_perm("  %s!%s cant tell which repo %s came from", YEL, RST, in[i].full);
+			continue;
+		}
+		{
+			char *full = xasprintf("%s-%s-%s", in[i].name, best->ver, best->build);
+			char *installed = xasprintf("%s-%s-%s", in[i].name, in[i].version, in[i].build);
+
+			if (strcmp(full, installed)) {
+				pick = xrealloc(pick, (np + 1) * sizeof *pick);
+				pick[np++] = best;
+				int same = !strcmp(in[i].version, best->ver);
+				char *from = same ? xasprintf("%s-%s", in[i].version, in[i].build) : xstrdup(in[i].version);
+				char *to = same ? xasprintf("%s-%s", best->ver, best->build) : xstrdup(best->ver);
+
+				ui_perm("    %-24s %-14s -> %-14s %s%7s  %s%s", in[i].name, from, to, DIM,
+					ui_size(best->csize * 1024.0), best->repo, RST);
+				changelog_entry(c, best->repo, best->file);
+				free(from), free(to);
+				total += best->csize;
+			}
+			free(full);
+			free(installed);
+		}
+	}
+
+	// same version, so only the .SlackBuild knows if BUILD went up
+	if (nchk && !dry) {
+		char **got = xmalloc((nchk + 1) * sizeof *got);
+
+		fetch_verify(c, chk, nchk, got);
+		for (int k = 0; k < nchk; k++) {
+			struct inst *x;
+			char *b = got[k] ? sbo_tarball_build(got[k], chk[k]->name) : NULL, *mine;
+
+			if (!b || !(x = installed_find(in, ni, chk[k]->name))) {
+				free(b);
+				continue;
+			}
+			mine = build_number(x->build);
+			if (strcmp(b, mine)) {
+				chk[k]->newbuild = b;
+				g_pend = xrealloc(g_pend, (g_npend + 1) * sizeof *g_pend);
+				g_pend[g_npend++] = chk[k];
+			} else {
+				free(b);
+			}
+			free(mine);
+		}
+		free(got);
+	}
+	for (int k = 0; k < g_npend; k++)
+		if (!planned(&p, g_pend[k]->name))
+			plan_sbo(db, c, in, ni, &p, g_pend[k], 0);
+	sqlite3_close(db);
+	for (int k = 0; k < p.n; k++) {
+		struct cand *x = p.pick[k];
+		char *from = NULL, *to;
+
+		if (x->have) {
+			char *copy = xstrdup(x->have), *nm, *ver, *arch, *bld;
+
+			if (split_pkgname(copy, &nm, &ver, &arch, &bld) == 0)
+				from = x->newbuild ? xasprintf("%s-%s", ver, bld) : xstrdup(ver);
+			free(copy);
+		}
+		to = x->newbuild ? xasprintf("%s-%s_SBo", x->ver, x->newbuild) : xstrdup(x->ver ? x->ver : "");
+		if (x->type == REPO_SBO)
+			ui_perm("    %-24s %-14s -> %-14s %s %s  %s%s", x->name, from ? from : "(new)", to, DIM,
+				x->repack ? "repack" : " build", x->repo, RST);
+		else
+			ui_perm("    %-24s %-14s -> %-14s %s%7s  %s%s", x->name, "(new)", to, DIM, ui_size(x->csize * 1024.0),
+				x->repo, RST);
+		if (x->readme)
+			ui_perm("  %s!%s %s's README has more deps or options, %sloaf info %s%s", YEL, RST, x->name, BOLD,
+				x->name, RST);
+		free(from), free(to);
+	}
+	if (skipped)
+		ui_perm("  %s%d on the ignore list, left alone%s", DIM, skipped, RST);
+	if (nchk && dry)
+		ui_perm("  %s%d SBo package%s checked by version only, a BUILD bump shows up on a real run%s", DIM, nchk,
+			nchk == 1 ? "" : "s", RST);
+	nall = np + p.n;
+	if (!nall) {
+		ui_perm("  everything is up to date");
+		*files = NULL;
+		return 0;
+	}
+	{
+		int fresh = 0, nbuild = 0, nrepack = 0;
+		char *what, *tail;
+
+		for (int k = 0; k < p.n; k++) {
+			fresh += !p.pick[k]->have;
+			nbuild += p.pick[k]->type == REPO_SBO && !p.pick[k]->repack;
+			nrepack += p.pick[k]->type == REPO_SBO && p.pick[k]->repack;
+			if (p.pick[k]->type != REPO_SBO)
+				total += p.pick[k]->csize;
+		}
+		what = xasprintf("%d upgrade%s%s%.0d%s", nall - fresh, nall - fresh == 1 ? "" : "s",
+				 fresh ? ", " : "", fresh, fresh ? " new" : "");
+		tail = xasprintf("%s%.0d%s%s%.0d%s", nbuild ? ", " : "", nbuild, nbuild ? " to build" : "",
+				 nrepack ? ", " : "", nrepack, nrepack ? " to repack" : "");
+		if (total)
+			ui_perm("  %s%s%s, %s to download%s", BOLD, what, RST, ui_size(total * 1024.0), tail);
+		else
+			ui_perm("  %s%s%s%s", BOLD, what, RST, tail);
+		free(what), free(tail);
+	}
+	if (dry) {
+		ui_perm("  %sdry run, nothing changed%s", DIM, RST);
+		*files = NULL;
+		return 0;
+	}
+	if (!yes && !ui_confirm(p.n ? "go? SlackBuilds get built first" : "go?", 1)) {
+		ui_perm("  say less, nothing changed");
+		exit(1);
+	}
+	{
+		struct cand **all = xmalloc((nall + 1) * sizeof *all);
+		char **bin = xmalloc((nall + 1) * sizeof *bin), **src = xmalloc((nall + 1) * sizeof *src);
+
+		for (int i = 0; i < np; i++)
+			all[i] = pick[i];
+		for (int i = 0; i < p.n; i++)
+			all[np + i] = p.pick[i];
+		fetch_split(c, all, nall, bin, src);
+		*files = xmalloc(nall * sizeof **files);
+		*repos = xmalloc(nall * sizeof **repos);
+		*builds = xmalloc(nall * sizeof **builds);
+		for (int i = 0; i < nall; i++) {
+			(*repos)[i] = all[i]->repo;
+			(*files)[i] = bin[i];
+			(*builds)[i] = NULL;
+			if (all[i]->type == REPO_SBO && src[i]) {
+				struct sbo *s = xmalloc(sizeof *s);
+
+				s->name = all[i]->name;
+				s->version = all[i]->ver;
+				s->tarball = src[i];
+				s->download = all[i]->dl;
+				s->md5 = all[i]->md5;
+				(*builds)[i] = s;
+			}
+		}
+		free(all), free(bin), free(src);
+	}
+	free(pick);
+	return nall;
+}
+
+char *repo_origin(struct conf *c, const char *root, const char *name)
+{
+	struct inst *in, *x;
+	int ni = installed_load(root ? root : "", &in), nv;
+	struct cand *v;
+	sqlite3 *db;
+	char *out = NULL;
+
+	if (!(x = installed_find(in, ni, name)))
+		return NULL;
+	db = index_db(c);
+	nv = find(db, c, name, NULL, &v);
+	for (int k = 0; k < nv && !out; k++) {
+		if (v[k].type == REPO_SBO ? !strcmp(tag_of(x->build), "_SBo")
+					  : v[k].build && !strcmp(tag_of(v[k].build), tag_of(x->build)))
+			out = xstrdup(v[k].repo);
+	}
+	sqlite3_close(db);
+	return out;
+}
+
+char **repo_fetch_exact(struct conf *c, char **fulls, int n)
+{
+	sqlite3 *db = index_db(c);
+	struct cand **pick = xmalloc((n + 1) * sizeof *pick);
+	char **out = xmalloc((n + 1) * sizeof *out), **got;
+	int *at = xmalloc((n + 1) * sizeof *at), np = 0;
+
+	for (int i = 0; i < n; i++) {
+		char *copy = xstrdup(fulls[i]), *name, *ver, *arch, *build;
+		struct cand *v;
+		int nv;
+
+		out[i] = NULL;
+		if (split_pkgname(copy, &name, &ver, &arch, &build) < 0) {
+			free(copy);
+			continue;
+		}
+		nv = find(db, c, name, NULL, &v);
+		for (int k = 0; k < nv; k++) {
+			if (v[k].type == REPO_SBO || !v[k].ver || !v[k].build || strcmp(v[k].ver, ver) ||
+			    strcmp(v[k].build, build))
+				continue;
+			pick[np] = &v[k];
+			at[np++] = i;
+			break;
+		}
+		free(copy);
+	}
+	sqlite3_close(db);
+	got = xmalloc((np + 1) * sizeof *got);
+	if (np)
+		fetch_verify(c, pick, np, got);
+	for (int k = 0; k < np; k++)
+		out[at[k]] = got[k];
+	free(pick), free(at), free(got);
+	return out;
+}

@@ -1,0 +1,5 @@
+/loaf
+*.o
+/dev/
+*.part
+/loaf-*.tar.gz
