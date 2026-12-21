@@ -185,6 +185,9 @@ char **repo_fetch_exact(struct conf *c, char **fulls, int n);
 int cmd_check(struct conf *c, int argc, char **argv);
 int cmd_fix(struct conf *c, int argc, char **argv);
 int cmd_newconf(struct conf *c, int argc, char **argv);
+int cmd_owns(struct conf *c, int argc, char **argv);
+int cmd_provides(struct conf *c, int argc, char **argv);
+void manifest_index(const char *bz2);
 struct sbo {
 	char *name, *version, *tarball, *download, *md5;
 };

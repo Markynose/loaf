@@ -9,7 +9,7 @@
 
 struct job {
 	struct repo *r;
-	int id, first, nf, npkgs, clog;
+	int id, first, nf, npkgs, clog, ok;
 	char *fpr;
 };
 
@@ -112,6 +112,93 @@ static int verify(struct conf *c, struct job *j, struct fetch *f)
 	return 0;
 }
 
+// MANIFEST.bz2 for loaf provides, only for dirs the index actually uses
+static void manifests(struct conf *c, sqlite3 *db, struct job *jobs, int nj)
+{
+	struct fetch *f = NULL;
+	char **sums = NULL;
+	int nf = 0;
+	sqlite3_stmt *st = db_prep(db, "SELECT 1 FROM pkg WHERE repo = ?1 AND (location = ?2 OR location LIKE ?3) LIMIT 1");
+
+	for (int i = 0; i < nj; i++) {
+		struct job *j = &jobs[i];
+		char *path, *line = NULL;
+		size_t cap = 0;
+		FILE *in;
+
+		if (!j->ok || j->r->type != REPO_PACKAGES)
+			continue;
+		path = xasprintf("%s/repos/%s/CHECKSUMS.md5", c->cache, j->r->name);
+		in = fopen(path, "r");
+		while (in && getline(&line, &cap, in) > 0) {
+			char *rel = trim(line), *dir;
+			size_t l;
+
+			if (strspn(rel, "0123456789abcdef") != 32)
+				continue;
+			rel += 32 + strspn(rel + 32, " *");
+			l = strlen(rel);
+			if (strncmp(rel, "./", 2) || l < 14 || strcmp(rel + l - 13, "/MANIFEST.bz2"))
+				continue;
+			dir = xasprintf("%.*s", (int)(l - 13), rel);
+			if (strcmp(dir, ".")) {
+				char *deep = xasprintf("%s/%%", dir);
+				int used;
+
+				sqlite3_bind_int(st, 1, j->id);
+				sqlite3_bind_text(st, 2, dir, -1, SQLITE_STATIC);
+				sqlite3_bind_text(st, 3, deep, -1, SQLITE_STATIC);
+				used = sqlite3_step(st) == SQLITE_ROW;
+				sqlite3_reset(st);
+				free(deep);
+				if (!used) {
+					free(dir);
+					continue;
+				}
+			}
+			free(dir);
+			add(&f, &nf, c, j->r, rel + 2);
+			f[nf - 1].optional = 1;
+			sums = xrealloc(sums, nf * sizeof *sums);
+			sums[nf - 1] = xstrdup(path);
+		}
+		if (in)
+			fclose(in);
+		free(line);
+		free(path);
+	}
+	sqlite3_finalize(st);
+	if (!nf)
+		return;
+	if (fetch_run(f, nf, 4) < 0)
+		interrupted();
+	for (int i = 0; i < nf; i++) {
+		char want[33], got[33], *rel = f[i].url;
+
+		if (f[i].status == FETCH_UNCHANGED) {
+			char *idx = xasprintf("%.*s.idx", (int)(strlen(f[i].dest) - 4), f[i].dest);
+
+			if (access(idx, F_OK) != 0) {
+				ui_status("indexing %s", f[i].label);
+				manifest_index(f[i].dest);
+			}
+			free(idx);
+		}
+		if (f[i].status != FETCH_OK)
+			continue;
+		for (int k = 0; k < nj; k++)
+			if (!strncmp(f[i].url, jobs[k].r->url, strlen(jobs[k].r->url)))
+				rel = xasprintf("./%s", f[i].url + strlen(jobs[k].r->url));
+		if (checksums_lookup(sums[i], rel, want) == 0 && md5_file(f[i].part, got) == 0 && !strcmp(want, got)) {
+			fetch_commit(&f[i]);
+			ui_status("indexing %s", f[i].label);
+			manifest_index(f[i].dest);
+		} else {
+			fetch_discard(&f[i]);
+		}
+	}
+}
+
 static int reindex(sqlite3 *db, struct job *j, struct fetch *f)
 {
 	struct repo *r = j->r;
@@ -191,6 +278,7 @@ int cmd_update(struct conf *c, int argc, char **argv)
 			add(&f, &nf, c, r, r->index[k]);
 		j->nf = nf - j->first;
 		j->clog = -1;
+		j->ok = 0;
 		if (r->type == REPO_PACKAGES) {
 			j->clog = nf;
 			add(&f, &nf, c, r, "ChangeLog.txt");
@@ -229,6 +317,7 @@ int cmd_update(struct conf *c, int argc, char **argv)
 			continue;
 		}
 		if (same && j->npkgs > 0) {
+			j->ok = 1;
 			take_changelog(c, j, f);
 			ui_perm("  = %-12s %sup to date, %d packages%s", j->r->name, DIM, j->npkgs, RST);
 			total += j->npkgs;
@@ -246,10 +335,12 @@ int cmd_update(struct conf *c, int argc, char **argv)
 			fetch_commit(&jf[k]);
 		take_changelog(c, j, f);
 		n = reindex(db, j, jf);
+		j->ok = 1;
 		total += n;
 		ui_perm("  + %-12s %d packages, signature good", j->r->name, n);
 	}
 
+	manifests(c, db, jobs, nj);
 	ui_clear();
 	ui_perm("%s", "");
 	ui_perm("  %d packages from %d repos in %.1fs%s", total, nj - bad, (now_ms() - t0) / 1000.0,

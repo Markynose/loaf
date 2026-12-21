@@ -25,6 +25,8 @@ static const struct {
 	{ "check", cmd_check },
 	{ "fix", cmd_fix },
 	{ "new-configs", cmd_newconf },
+	{ "owns", cmd_owns },
+	{ "provides", cmd_provides },
 };
 
 static int usage(FILE *o, int rc)
@@ -53,6 +55,8 @@ static int usage(FILE *o, int rc)
 	      "                           look for missing, changed and broken things. changes nothing\n"
 	      "  fix [-y]                 reinstall whatever check found broken, as one undoable change\n"
 	      "  new-configs              go through .new config files: keep, overwrite, diff\n"
+	      "  owns PATH...             which installed package a file came from\n"
+	      "  provides FILE            which package in the repos has a file, like libfoo.so.3\n"
 	      "\n"
 	      "  -n, --dry-run            show what install, remove or upgrade would do, change nothing\n"
 	      "  --root DIR               work on the system mounted at DIR, like ROOT= for pkgtools\n"

@@ -99,6 +99,8 @@ builds need a subuid range for whoever builds (/etc/subuid), so
     loaf check                    look for missing and changed files
     loaf fix                      reinstall whatever check found broken
     loaf new-configs              go through .new config files
+    loaf owns /usr/bin/foo        which installed package a file came from
+    loaf provides libfoo.so.3     which package in the repos has it
 
 `--root DIR` works on a system mounted somewhere else, like ROOT= for
 pkgtools. `ignore = kernel-*` in the config keeps packages out of
