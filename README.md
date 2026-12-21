@@ -49,12 +49,13 @@ install has all of them
 
 ## installing
 
-as a slackware package:
+as a slackware package, the first time:
 
     make dist
-    cp loaf-*.tar.gz packaging/
     su -c 'packaging/loaf.SlackBuild'
     su -c 'installpkg /tmp/loaf-*_loaf.txz'
+
+after that loaf builds itself: `make dist && loaf upgrade ./packaging`
 
 or straight from the tree:
 
@@ -94,6 +95,7 @@ builds need a subuid range for whoever builds (/etc/subuid), so
     loaf install bwbar            install from the repos
     loaf install ./foo.txz        install a package file
     loaf install sbo/ffmpegfs     build it and its REQUIRES (-j N for cores, all by default)
+    loaf install ./mything        build a SlackBuild from a local dir (NAME.info optional)
     loaf upgrade                  upgrade everything
     loaf upgrade -n               show what would be upgraded
     loaf remove bwbar

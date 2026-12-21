@@ -190,7 +190,7 @@ int cmd_owns(struct conf *c, int argc, char **argv);
 int cmd_provides(struct conf *c, int argc, char **argv);
 void manifest_index(const char *bz2);
 struct sbo {
-	char *name, *version, *tarball, *download, *md5;
+	char *name, *version, *tarball, *download, *md5, *dir;
 };
 
 int repo_for_install(struct conf *c, const char *root, char **names, int n, int yes, int dry, char ***files,
@@ -202,6 +202,8 @@ int repo_for_upgrade(struct conf *c, const char *root, char **names, int n, int 
 int libscan(const char *root, char ***names);
 int repo_gone(char ***names);
 int repo_is_dep(int i);
+int repo_is_local(const char *arg);
+void repo_local_upgrade(int on);
 int repo_orphans(struct conf *c, const char *root, sqlite3 *state, char ***out);
 long long sbo_clean(int dry);
 int cmd_clean(struct conf *c, int argc, char **argv);

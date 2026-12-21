@@ -1,13 +1,15 @@
 #include "loaf.h"
 
+#include <dirent.h>
 #include <fnmatch.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 struct cand {
-	char *repo, *url, *file, *loc, *ver, *build, *fpr, *name, *req, *dl, *md5, *have, *newbuild;
+	char *repo, *url, *file, *loc, *ver, *build, *fpr, *name, *req, *dl, *md5, *have, *newbuild, *dir;
 	int type, priority, gpg, readme, repack, asked;
 	long long csize;
 };
@@ -57,7 +59,7 @@ static int find(sqlite3 *db, struct conf *c, const char *name, const char *repo,
 		x->readme = 0;
 		x->repack = 0;
 		x->asked = 0;
-		x->have = x->newbuild = NULL;
+		x->have = x->newbuild = x->dir = NULL;
 		if (x->type == REPO_SBO && x->loc) {
 			char *sl = strrchr(x->loc, '/');
 
@@ -263,6 +265,133 @@ static void plan_deps(sqlite3 *db, struct conf *c, struct inst *in, int ni, stru
 		plan_add(p, x);
 }
 
+static int g_local_upgrade;
+
+void repo_local_upgrade(int on)
+{
+	g_local_upgrade = on;
+}
+
+// KEY="value" out of a .info, the way sh reads it: backslash-newline is a space
+static char *info_get(const char *text, const char *key)
+{
+	char *pat = xasprintf("%s=\"", key), *out = NULL;
+	const char *p = text;
+
+	while ((p = strstr(p, pat))) {
+		if (p == text || p[-1] == '\n') {
+			const char *q = p + strlen(pat);
+			size_t n = 0;
+
+			out = xmalloc(strlen(q) + 1);
+			for (; *q && *q != '"'; q++) {
+				if (*q == '\\' && q[1] == '\n') {
+					q++;
+					out[n++] = ' ';
+				} else {
+					out[n++] = *q == '\n' || *q == '\t' ? ' ' : *q;
+				}
+			}
+			out[n] = 0;
+			break;
+		}
+		p++;
+	}
+	free(pat);
+	if (out) {
+		char *t = trim(out), *w = out;
+
+		for (char *r = t; *r; r++)
+			if (*r != ' ' || (w > out && w[-1] != ' '))
+				*w++ = *r;
+		*w = 0;
+	}
+	return out;
+}
+
+int repo_is_local(const char *arg)
+{
+	struct stat st;
+	size_t l = strlen(arg);
+
+	if (strncmp(arg, "./", 2) && strncmp(arg, "../", 3) && arg[0] != '/' && strcmp(arg, ".") && strcmp(arg, ".."))
+		return 0;
+	if (stat(arg, &st) < 0)
+		return 0;
+	return S_ISDIR(st.st_mode) || (S_ISREG(st.st_mode) && l > 11 && !strcmp(arg + l - 11, ".SlackBuild"));
+}
+
+// a dir with one NAME.SlackBuild in it, or the .SlackBuild itself. NAME.info is optional
+static struct cand *local_cand(const char *arg)
+{
+	struct cand *x = xmalloc(sizeof *x);
+	char *dir, *name = NULL, *sb, *info, *text;
+	struct stat st;
+	int x86_64 = 1;
+
+	memset(x, 0, sizeof *x);
+	if (stat(arg, &st) < 0 || !(dir = realpath(arg, NULL)))
+		die("cant use %s", arg);
+	if (S_ISREG(st.st_mode)) {
+		char *sl = strrchr(dir, '/');
+
+		name = xasprintf("%.*s", (int)(strlen(sl + 1) - 11), sl + 1);
+		*sl = 0;
+	} else {
+		DIR *d = opendir(dir);
+		struct dirent *e;
+		int n = 0;
+
+		while (d && (e = readdir(d))) {
+			size_t l = strlen(e->d_name);
+
+			if (l > 11 && !strcmp(e->d_name + l - 11, ".SlackBuild")) {
+				free(name);
+				name = xasprintf("%.*s", (int)(l - 11), e->d_name);
+				n++;
+			}
+		}
+		if (d)
+			closedir(d);
+		if (n != 1)
+			die("%s has %d SlackBuilds, point at the one u mean", arg, n);
+	}
+	sb = xasprintf("%s/%s.SlackBuild", dir, name);
+	info = xasprintf("%s/%s.info", dir, name);
+	x->type = REPO_SBO;
+	x->repo = "local";
+	x->name = name;
+	x->dir = dir;
+	x->file = xstrdup(arg);
+	if ((text = slurp_file(info))) {
+		char *d64 = info_get(text, "DOWNLOAD_x86_64"), *m64 = info_get(text, "MD5SUM_x86_64");
+
+		x->ver = info_get(text, "VERSION");
+		x->req = info_get(text, "REQUIRES");
+		if (x86_64 && d64 && *d64) {
+			x->dl = d64, x->md5 = m64;
+		} else {
+			x->dl = info_get(text, "DOWNLOAD");
+			x->md5 = info_get(text, "MD5SUM");
+		}
+		free(text);
+	}
+	if (!x->ver && (text = slurp_file(sb))) {
+		char *v = strstr(text, "VERSION=${VERSION:-");
+
+		if (v) {
+			v += 19;
+			x->ver = xasprintf("%.*s", (int)strcspn(v, "}"), v);
+		}
+		free(text);
+	}
+	if (!x->ver)
+		x->ver = xstrdup("?");
+	x->repack = sbo_repack(x->name, NULL, x->dl);
+	free(sb), free(info);
+	return x;
+}
+
 static sqlite3 *index_db(struct conf *c);
 
 // plan_deps needs a handle after the main one is closed
@@ -295,8 +424,23 @@ int repo_for_install(struct conf *c, const char *root, char **names, int n, int 
 		char *slash = strchr(names[i], '/'), *repo = slash ? xasprintf("%.*s", (int)(slash - names[i]), names[i]) : NULL;
 		const char *name = slash ? slash + 1 : names[i];
 		struct cand *v;
-		int nv = find(db, c, name, repo, &v), k;
+		int nv, k;
 
+		if (repo_is_local(names[i])) {
+			struct cand *lx = local_cand(names[i]);
+
+			if ((have = installed_find(in, ni, lx->name)) && !g_local_upgrade) {
+				ui_perm("  = %s is installed. %sloaf upgrade %s%s builds it again", have->full, BOLD, names[i], RST);
+			} else {
+				lx->asked = 1;
+				lx->have = have ? have->full : NULL;
+				plan_deps(db, c, in, ni, &p, lx, 0, 1);
+				asked++;
+			}
+			free(repo);
+			continue;
+		}
+		nv = find(db, c, name, repo, &v);
 		if (!nv)
 			die("no package called %s%s%s, typo o algo? try `loaf search %s`", name, repo ? " in " : "", repo ? repo : "", name);
 		if ((have = installed_find(in, ni, name))) {
@@ -326,7 +470,10 @@ int repo_for_install(struct conf *c, const char *root, char **names, int n, int 
 		for (int i = 0; i < p.n; i++) {
 			struct cand *x = p.pick[i];
 
-			if (x->type == REPO_SBO)
+			if (x->type == REPO_SBO && x->dir)
+				ui_perm("  %s %s-%s  %sfrom %s, local, nobody checked it%s", dry ? "would build" : "build  ",
+					x->name, x->ver, DIM, x->file, RST);
+			else if (x->type == REPO_SBO)
 				ui_perm("  %s %s-%s  %sfrom %s%s%s", x->repack ? (dry ? "would repack" : "repack ")
 									      : (dry ? "would build" : "build  "),
 					x->name, x->ver, DIM, x->repo, x->repack ? ", a prebuilt binary" : "", RST);
@@ -353,9 +500,9 @@ int repo_for_install(struct conf *c, const char *root, char **names, int n, int 
 		int ns = 0;
 
 		for (int i = 0; i < p.n; i++) {
-			if (p.pick[i]->type == REPO_SBO)
+			if (p.pick[i]->type == REPO_SBO && !p.pick[i]->dir)
 				src[ns++] = p.pick[i];
-			else
+			else if (p.pick[i]->type != REPO_SBO)
 				bin[nbin++] = p.pick[i];
 		}
 		gotb = xmalloc((nbin + 1) * sizeof *gotb);
@@ -378,12 +525,13 @@ int repo_for_install(struct conf *c, const char *root, char **names, int n, int 
 			(*builds)[i] = NULL;
 			if (x->type != REPO_SBO) {
 				(*files)[i] = gotb[b++];
-			} else if (gots[sb++]) {
+			} else if (x->dir || gots[sb++]) {
 				struct sbo *s = xmalloc(sizeof *s);
 
+				s->dir = x->dir;
 				s->name = x->name;
 				s->version = x->ver;
-				s->tarball = gots[sb - 1];
+				s->tarball = x->dir ? NULL : gots[sb - 1];
 				s->download = x->dl;
 				s->md5 = x->md5;
 				(*builds)[i] = s;
@@ -881,6 +1029,7 @@ int repo_for_upgrade(struct conf *c, const char *root, char **names, int n, int 
 			if (all[i]->type == REPO_SBO && src[i]) {
 				struct sbo *s = xmalloc(sizeof *s);
 
+				s->dir = NULL;
 				s->name = all[i]->name;
 				s->version = all[i]->ver;
 				s->tarball = src[i];

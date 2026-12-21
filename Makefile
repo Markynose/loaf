@@ -24,8 +24,9 @@ install: loaf
 
 dist:
 	git archive --prefix=loaf-$(VERSION)/ -o loaf-$(VERSION).tar.gz HEAD
+	cp loaf-$(VERSION).tar.gz packaging/
 
 clean:
-	rm -f loaf $(OBJ) loaf-*.tar.gz
+	rm -f loaf $(OBJ) loaf-*.tar.gz packaging/loaf-*.tar.gz
 
 .PHONY: install dist clean

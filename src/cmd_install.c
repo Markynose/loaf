@@ -464,12 +464,22 @@ int cmd_upgrade(struct conf *c, int argc, char **argv)
 	named = !cli.nargs || by_name(&cli);
 	if (cli.rebuild && !named)
 		die("--rebuild takes names, not package files");
-	if (named)
-		cli.nargs = repo_for_upgrade(c, o.root, cli.args, cli.nargs, cli.yes, cli.dry, cli.rebuild, &cli.args, &repos,
-					     &builds);
-	else if (cli.dry) {
-		dry_upgrade(&cli, &o);
-		return finish(NULL, 0);
+	{
+		int local = 0;
+
+		for (int i = 0; i < cli.nargs; i++)
+			local |= repo_is_local(cli.args[i]);
+		if (named && local) {
+			repo_local_upgrade(1);
+			cli.nargs = repo_for_install(c, o.root, cli.args, cli.nargs, cli.yes, cli.dry, &cli.args, &repos,
+						     &builds);
+		} else if (named) {
+			cli.nargs = repo_for_upgrade(c, o.root, cli.args, cli.nargs, cli.yes, cli.dry, cli.rebuild, &cli.args,
+						     &repos, &builds);
+		} else if (cli.dry) {
+			dry_upgrade(&cli, &o);
+			return finish(NULL, 0);
+		}
 	}
 	if (cli.dry)
 		return 0;

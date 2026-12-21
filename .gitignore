@@ -3,3 +3,4 @@
 /dev/
 *.part
 /loaf-*.tar.gz
+/packaging/loaf-*.tar.gz

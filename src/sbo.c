@@ -284,9 +284,19 @@ static int build_child(const struct sbo *s, const struct who *w, const char *mak
 	if (mkdirp(sbo, 0755) < 0 || mkdirp(srcdir, 0755) < 0 || mkdirp(tmp, 0755) < 0 || mkdirp(out, 0755) < 0 ||
 	    mkparent(log) < 0)
 		die("cant make the build dirs under %s: %s", cache, strerror(errno));
-	ui_status("%s  unpacking the SlackBuild", s->name);
-	if (run(tar, 1) != 0 || access(script, R_OK) != 0)
-		die("%s: the SlackBuild tarball didnt unpack into %s", s->name, work);
+	if (s->dir) {
+		char *src = xasprintf("%s/.", s->dir);
+		char *cp[] = { "cp", "-a", src, work, NULL };
+
+		ui_status("%s  copying %s", s->name, s->dir);
+		if (mkdirp(work, 0755) < 0 || run(cp, 1) != 0 || access(script, R_OK) != 0)
+			die("%s: cant copy %s to build in (can %s read it?)", s->name, s->dir, w->name);
+		free(src);
+	} else {
+		ui_status("%s  unpacking the SlackBuild", s->name);
+		if (run(tar, 1) != 0 || access(script, R_OK) != 0)
+			die("%s: the SlackBuild tarball didnt unpack into %s", s->name, work);
+	}
 	if ((rc = sources(s, srcdir, work)) != BUILT)
 		return rc;
 
