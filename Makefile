@@ -19,6 +19,8 @@ $(OBJ): src/loaf.h
 install: loaf
 	install -Dm755 loaf $(DESTDIR)$(PREFIX)/bin/loaf
 	install -Dm644 etc/loaf.conf $(DESTDIR)$(SYSCONF)/loaf/loaf.conf.new
+	install -Dm644 completions/loaf.bash $(DESTDIR)$(PREFIX)/share/bash-completion/completions/loaf
+	install -Dm644 completions/_loaf $(DESTDIR)$(PREFIX)/share/zsh/site-functions/_loaf
 
 dist:
 	git archive --prefix=loaf-$(VERSION)/ -o loaf-$(VERSION).tar.gz HEAD

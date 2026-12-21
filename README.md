@@ -60,7 +60,8 @@ or straight from the tree:
 
     su -c 'make install'
 
-the config goes to /etc/loaf/loaf.conf (as .new if theres one already)
+the config goes to /etc/loaf/loaf.conf (as .new if theres one already). tab
+completion for bash and zsh comes along, for commands and package names
 
 ## first run
 

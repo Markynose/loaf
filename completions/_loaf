@@ -1,0 +1,89 @@
+#compdef loaf
+# zsh completion for loaf
+
+_loaf_installed()
+{
+	local -a pkgs
+	pkgs=(/var/lib/pkgtools/packages/*(N:t))
+	compadd -- ${pkgs%-*-*-*}
+}
+
+# search wants a word, so nothing until theres one. REPO/word works too
+_loaf_available()
+{
+	local word=$PREFIX repo=
+	if [[ $word == */* ]]; then
+		repo=${word%%/*}/
+		word=${word#*/}
+	fi
+	[[ -n $word ]] || return
+	compadd -- ${(f)"$(loaf search "$repo$word" 2>/dev/null |
+		awk -v r="$repo" -v w="$word" 'NF >= 3 && $2 !~ /^results?,$/ && index($1, w) == 1 { print r $1 }')"}
+}
+
+_loaf()
+{
+	local -a cmds
+	cmds=(
+		'update:fetch and check every repos index'
+		'search:find packages by name'
+		'info:everything about a package'
+		'repos:list repos and their keys'
+		'key:download a repos gpg key and pin it'
+		'install:install from the repos or package files'
+		'remove:remove installed packages'
+		'upgrade:upgrade from the repos or files'
+		'log:what loaf changed'
+		'undo:put a change back'
+		'check:look for missing, changed and broken things'
+		'fix:reinstall whatever check found broken'
+		'new-configs:go through .new config files'
+		'owns:which installed package a file came from'
+		'provides:which package in the repos has a file'
+		'clean:delete downloads and build leftovers'
+	)
+	local i cmd
+	for ((i = 2; i < CURRENT; i++)); do
+		case $words[i] in
+		-c|--config) ((i++)) ;;
+		-*) ;;
+		*) cmd=$words[i]; break ;;
+		esac
+	done
+	if [[ -z $cmd ]]; then
+		_arguments '(-c --config)'{-c,--config}'[config file]:file:_files' \
+			'(-h --help)'{-h,--help}'[help]' '(-V --version)'{-V,--version}'[version]' \
+			'1:command:->cmd' && return
+		_describe command cmds
+		return
+	fi
+	case $cmd in
+	search) _arguments '(-d --desc)'{-d,--desc}'[descriptions too]' '(-b --bin)'{-b,--bin}'[only prebuilt binary SlackBuilds]' '*:word:' ;;
+	info) _loaf_available ;;
+	key) compadd -- ${(f)"$(loaf repos 2>/dev/null | awk 'NR > 1 { print $1 }')"} ;;
+	install)
+		if [[ $PREFIX == -* ]]; then
+			compadd -- -y --yes -n --dry-run -j --jobs --root
+		elif [[ $PREFIX == (.|/|~)* ]]; then
+			_files
+		else
+			_loaf_available
+		fi ;;
+	remove)
+		if [[ $PREFIX == -* ]]; then compadd -- -n --dry-run -y --yes --root; else _loaf_installed; fi ;;
+	upgrade)
+		if [[ $PREFIX == -* ]]; then
+			compadd -- -y --yes -n --dry-run -j --jobs --reinstall --install-new --rebuild --root
+		elif [[ $PREFIX == (.|/|~)* ]]; then
+			_files
+		else
+			_loaf_installed
+		fi ;;
+	undo|log) compadd -- -y --yes --root ;;
+	check) compadd -- -v --deep --accept --root ;;
+	fix|clean) compadd -- -y --yes -n --dry-run --root ;;
+	owns) _files ;;
+	esac
+}
+
+_loaf "$@"
