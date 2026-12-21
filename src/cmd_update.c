@@ -51,10 +51,13 @@ static void take_changelog(struct conf *c, struct job *j, struct fetch *f)
 	if (x->status != FETCH_OK)
 		return;
 	sums = xasprintf("%s/repos/%s/CHECKSUMS.md5", c->cache, j->r->name);
-	if (checksums_lookup(sums, "./ChangeLog.txt", want) == 0 && md5_file(x->part, got) == 0 && !strcmp(want, got))
+	if (checksums_lookup(sums, "./ChangeLog.txt", want) == 0 && md5_file(x->part, got) == 0 && !strcmp(want, got)) {
 		fetch_commit(x);
-	else
+	} else {
 		fetch_discard(x);
+		ui_perm("  %s  %s: ChangeLog.txt doesnt match CHECKSUMS.md5 (mirror mid-sync?), the next update tries again%s",
+			DIM, j->r->name, RST);
+	}
 	free(sums);
 }
 

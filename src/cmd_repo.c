@@ -260,6 +260,18 @@ static void plan_deps(sqlite3 *db, struct conf *c, struct inst *in, int ni, stru
 		plan_add(p, x);
 }
 
+static sqlite3 *index_db(struct conf *c);
+
+// plan_deps needs a handle after the main one is closed
+static sqlite3 *db_reopen(struct conf *c)
+{
+	static sqlite3 *db;
+
+	if (!db)
+		db = index_db(c);
+	return db;
+}
+
 static sqlite3 *index_db(struct conf *c)
 {
 	if (!c->db)
@@ -399,6 +411,13 @@ static void changelog_entry(struct conf *c, const char *repo, const char *file)
 	p += strlen(file) + 2;
 	while (*p == ' ')
 		p++;
+	{
+		size_t l = strcspn(p, "\n");
+
+		if ((l == 9 && !strncmp(p, "Upgraded.", 9)) || (l == 8 && !strncmp(p, "Rebuilt.", 8)))
+			if (!p[l] || strncmp(p + l + 1, "  ", 2))
+				return;
+	}
 	int sec = 0;
 	for (char *q = p;;) {
 		char *nl = strchr(q, '\n');
@@ -434,6 +453,117 @@ static int ignored(struct conf *c, const char *name)
 		if (!fnmatch(c->ignore[i], name, 0))
 			return 1;
 	return 0;
+}
+
+struct clog {
+	char *name, *series;
+	int added;
+};
+
+// newest Added. or Removed. per package in a repo's ChangeLog, main series only (not extra/, pasture/, testing/)
+static struct clog *clog_read(struct conf *c, const char *repo, int *n)
+{
+	char *path = xasprintf("%s/repos/%s/ChangeLog.txt", c->cache, repo), *line = NULL;
+	struct clog *v = NULL;
+	size_t cap = 0;
+	FILE *f = fopen(path, "r");
+
+	*n = 0;
+	free(path);
+	if (!f)
+		return NULL;
+	while (getline(&line, &cap, f) > 0) {
+		char *colon = strstr(line, ":"), *slash = strchr(line, '/'), *st, *base, *nm, *ver, *arch, *bld;
+		int added, dup = 0;
+
+		if (!colon || !slash || slash > colon || slash - line > 4 || slash == line ||
+		    strspn(line, "abcdefghijklmnopqrstuvwxyz") != (size_t)(slash - line) ||
+		    (strchr(slash + 1, '/') && strchr(slash + 1, '/') < colon))
+			continue;
+		st = colon + 1 + strspn(colon + 1, " \t");
+		if (strncmp(st, "Added.", 6) && strncmp(st, "Removed.", 8))
+			continue;
+		added = st[0] == 'A';
+		*colon = 0;
+		base = xstrdup(slash + 1);
+		if (strlen(base) > 4 && base[strlen(base) - 4] == '.')
+			base[strlen(base) - 4] = 0;
+		if (split_pkgname(base, &nm, &ver, &arch, &bld) == 0 && strspn(bld, "0123456789") == strlen(bld)) {
+			for (int k = 0; k < *n && !dup; k++)
+				dup = !strcmp(v[k].name, nm);
+			if (!dup) {
+				v = xrealloc(v, (*n + 1) * sizeof *v);
+				v[*n].name = xstrdup(nm);
+				v[*n].series = xasprintf("%.*s", (int)(slash - line), line);
+				v[(*n)++].added = added;
+			}
+		}
+		free(base);
+	}
+	free(line);
+	fclose(f);
+	return v;
+}
+
+// a series counts when at least half of it is installed: whoever skipped all of kde/ doesnt want its new stuff
+static int series_wanted(sqlite3 *db, const char *repo, const char *series, struct inst *in, int ni)
+{
+	sqlite3_stmt *st = db_prep(db, "SELECT p.name FROM pkg p JOIN repo r ON r.id = p.repo WHERE r.name = ?1"
+				       " AND (p.location = ?2 OR p.location LIKE ?3)");
+	char *loc = xasprintf("./%s", series), *deep = xasprintf("./%%/%s", series);
+	int total = 0, have = 0;
+
+	sqlite3_bind_text(st, 1, repo, -1, SQLITE_STATIC);
+	sqlite3_bind_text(st, 2, loc, -1, SQLITE_STATIC);
+	sqlite3_bind_text(st, 3, deep, -1, SQLITE_STATIC);
+	while (sqlite3_step(st) == SQLITE_ROW) {
+		total++;
+		have += installed_find(in, ni, (const char *)sqlite3_column_text(st, 0)) != NULL;
+	}
+	sqlite3_finalize(st);
+	free(loc), free(deep);
+	return total && have * 2 >= total;
+}
+
+static int declined(const char *root, const char *name)
+{
+	char *path = xasprintf("%s/var/lib/loaf/declined-new", root ? root : ""), *line = NULL;
+	size_t cap = 0;
+	int hit = 0;
+	FILE *f = fopen(path, "r");
+
+	free(path);
+	if (!f)
+		return 0;
+	while (!hit && getline(&line, &cap, f) > 0) {
+		line[strcspn(line, "\n")] = 0;
+		hit = !strcmp(line, name);
+	}
+	free(line);
+	fclose(f);
+	return hit;
+}
+
+static void decline(const char *root, struct cand **v, int n)
+{
+	char *path = xasprintf("%s/var/lib/loaf/declined-new", root ? root : "");
+	FILE *f = fopen(path, "a");
+
+	if (f) {
+		for (int i = 0; i < n; i++)
+			fprintf(f, "%s\n", v[i]->name);
+		fclose(f);
+	}
+	free(path);
+}
+
+static char **g_gone;
+static int g_ngone;
+
+int repo_gone(char ***names)
+{
+	*names = g_gone;
+	return g_ngone;
 }
 
 static char *build_number(const char *build)
@@ -474,9 +604,9 @@ int repo_for_upgrade(struct conf *c, const char *root, char **names, int n, int 
 {
 	sqlite3 *db = index_db(c);
 	struct inst *in;
-	struct cand **pick = NULL, **chk = NULL;
+	struct cand **pick = NULL, **chk = NULL, **fresh = NULL;
 	struct plan p = { 0 };
-	int ni = installed_load(root ? root : "", &in), np = 0, nchk = 0, skipped = 0, nall;
+	int ni = installed_load(root ? root : "", &in), np = 0, nchk = 0, skipped = 0, nall, nfresh = 0;
 	long long total = 0;
 
 	*repos = NULL;
@@ -596,6 +726,34 @@ int repo_for_upgrade(struct conf *c, const char *root, char **names, int n, int 
 	for (int k = 0; k < g_npend; k++)
 		if (!planned(&p, g_pend[k]->name))
 			plan_deps(db, c, in, ni, &p, g_pend[k], 0, 1);
+
+	// -current: what Pat added that isnt here yet, and what he dropped thats still here
+	g_gone = NULL;
+	g_ngone = 0;
+	if (!n) {
+		for (int r = 0; r < c->nrepos; r++) {
+			struct repo *rp = &c->repos[r];
+			struct clog *cl;
+			int ncl;
+
+			if (!rp->enabled || rp->type != REPO_PACKAGES || !(cl = clog_read(c, rp->name, &ncl)))
+				continue;
+			for (int k = 0; k < ncl; k++) {
+				struct inst *have = installed_find(in, ni, cl[k].name);
+				struct cand *v;
+				int nv = find(db, c, cl[k].name, rp->name, &v);
+
+				if (cl[k].added && !have && nv && !ignored(c, cl[k].name) && !declined(root, cl[k].name) &&
+				    !planned(&p, cl[k].name) && series_wanted(db, rp->name, cl[k].series, in, ni)) {
+					fresh = xrealloc(fresh, (nfresh + 1) * sizeof *fresh);
+					fresh[nfresh++] = &v[0];
+				} else if (!cl[k].added && have && !nv && !*tag_of(have->build)) {
+					g_gone = xrealloc(g_gone, (g_ngone + 1) * sizeof *g_gone);
+					g_gone[g_ngone++] = xstrdup(have->full);
+				}
+			}
+		}
+	}
 	sqlite3_close(db);
 	for (int k = 0; k < p.n; k++) {
 		struct cand *x = p.pick[k];
@@ -620,12 +778,38 @@ int repo_for_upgrade(struct conf *c, const char *root, char **names, int n, int 
 				x->name, RST);
 		free(from), free(to);
 	}
+	if (nfresh) {
+		long long fs = 0;
+
+		ui_perm("  %snew in -current:%s", BOLD, RST);
+		for (int k = 0; k < nfresh; k++) {
+			ui_perm("    %-24s %-14s -> %-14s %s%7s  %s%s", fresh[k]->name, "(new)", fresh[k]->ver, DIM,
+				ui_size(fresh[k]->csize * 1024.0), fresh[k]->repo, RST);
+			fs += fresh[k]->csize;
+		}
+		if (dry) {
+			ui_perm("  %sa real run asks about those %d, %s%s", DIM, nfresh, ui_size(fs * 1024.0), RST);
+		} else if (yes || ui_confirm("install the new ones?", 1)) {
+			for (int k = 0; k < nfresh; k++)
+				if (!planned(&p, fresh[k]->name))
+					plan_deps(db_reopen(c), c, in, ni, &p, fresh[k], 0, 1);
+		} else {
+			decline(root, fresh, nfresh);
+			ui_perm("  %sok, they wont be offered again. loaf install NAME still works%s", DIM, RST);
+		}
+	}
+	if (g_ngone && dry)
+		ui_perm("  %sgone from -current but still here: %d, a real run asks after upgrading%s", DIM, g_ngone, RST);
 	if (skipped)
 		ui_perm("  %s%d on the ignore list, left alone%s", DIM, skipped, RST);
 	if (nchk && dry)
 		ui_perm("  %s%d SBo package%s checked by version only, a BUILD bump shows up on a real run%s", DIM, nchk,
 			nchk == 1 ? "" : "s", RST);
 	nall = np + p.n;
+	if (!nall && g_ngone && !dry) {
+		*files = NULL;
+		return 0;
+	}
 	if (!nall) {
 		ui_perm("  everything is up to date");
 		*files = NULL;

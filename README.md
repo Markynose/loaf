@@ -32,7 +32,10 @@ and a check of the system against the original packages
   SBo packages on a new version or a BUILD bump, and afterwards looks at what
   every SBo package links against. one that lost a library gets offered a
   rebuild, or `loaf upgrade --rebuild NAME` does it whenever
-- upgrades show each package's ChangeLog entry and flag security fixes
+- upgrades show each package's ChangeLog entry and flag security fixes. on
+  -current they also offer what Pat added (only from series you mostly have,
+  so no kde/ if you skipped kde/), and after upgrading they ask about whatever
+  he dropped thats still installed. a no to the new ones sticks
 - `--dry-run` on everything that changes the system
 
 ## building

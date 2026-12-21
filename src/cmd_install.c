@@ -534,6 +534,36 @@ int cmd_upgrade(struct conf *c, int argc, char **argv)
 			ui_perm("    %s", newconf[k]);
 	}
 	{
+		char **gone;
+		int ngone = named ? repo_gone(&gone) : 0;
+
+		if (ngone && !ui_interrupted()) {
+			ui_perm("  %s!%s gone from -current but still installed:", YEL, RST);
+			for (int k = 0; k < ngone; k++)
+				ui_perm("    %s", gone[k]);
+			if (cli.yes || !ui_confirm("remove them?", 0)) {
+				ui_perm("  %sleft as is. loaf remove NAME whenever%s", DIM, RST);
+			} else {
+				for (int k = 0; k < ngone && !ui_interrupted(); k++) {
+					char *oldfile = keep_for_undo(o.root, gone[k]);
+					struct removed_pkg res;
+
+					if (pkg_remove(&o, gone[k], &res)) {
+						free(oldfile);
+						failed++;
+						continue;
+					}
+					op(state, "remove", res.shortname, NULL, oldfile, NULL);
+					free(oldfile);
+					state_forget(state, res.shortname);
+					show_output(res.douninst_output);
+					ui_perm("  - %s  %s%zu files deleted%s", res.shortname, DIM, res.nfiles, RST);
+					removed_pkg_free(&res);
+				}
+			}
+		}
+	}
+	{
 		int changed = g_nops, rc = finish(state, failed);
 
 		if (changed && !cli.rebuild && !ui_interrupted())

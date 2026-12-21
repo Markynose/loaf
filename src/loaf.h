@@ -196,6 +196,7 @@ int sbo_jobs(void);
 int repo_for_upgrade(struct conf *c, const char *root, char **names, int n, int yes, int dry, int rebuild,
 		     char ***files, char ***repos, struct sbo ***builds);
 int libscan(const char *root, char ***names);
+int repo_gone(char ***names);
 char *sbo_tarball_build(const char *tarball, const char *name);
 int sbo_repack(const char *name, const char *arch, const char *download);
 int cmd_undo(struct conf *c, int argc, char **argv);
