@@ -187,39 +187,76 @@ static void plan_add(struct plan *p, struct cand *x)
 static struct cand **g_pend;
 static int g_npend;
 
-// REQUIRES first, depth first, so everything is installed before whatever builds against it
-static void plan_sbo(sqlite3 *db, struct conf *c, struct inst *in, int ni, struct plan *p, struct cand *x, int depth)
+// SBo lists "a b c", binary repos (slapt-get style) "a,b >= 1.2,c|d". each entry: its alternatives, versions cut off
+static char ***req_list(const struct cand *x, int *n)
 {
-	char *req = xstrdup(x->req ? x->req : ""), *save, *tok;
+	char *req = xstrdup(x->req ? x->req : ""), *save, *tok, ***out = NULL;
+
+	*n = 0;
+	for (tok = strtok_r(req, x->type == REPO_SBO ? " \t" : ",", &save); tok;
+	     tok = strtok_r(NULL, x->type == REPO_SBO ? " \t" : ",", &save)) {
+		char **alts = NULL, *s2, *a;
+		int na = 0;
+
+		for (a = strtok_r(tok, "|", &s2); a; a = strtok_r(NULL, "|", &s2)) {
+			a += strspn(a, " \t");
+			a[strcspn(a, " \t<>=")] = 0;
+			if (!*a)
+				continue;
+			alts = xrealloc(alts, (na + 2) * sizeof *alts);
+			alts[na++] = xstrdup(a);
+			alts[na] = NULL;
+		}
+		if (!na)
+			continue;
+		out = xrealloc(out, (*n + 1) * sizeof *out);
+		out[(*n)++] = alts;
+	}
+	free(req);
+	return out;
+}
+
+// REQUIRES first, depth first, so everything is installed before whatever builds against it
+static void plan_deps(sqlite3 *db, struct conf *c, struct inst *in, int ni, struct plan *p, struct cand *x, int depth,
+		      int self)
+{
+	char ***reqs;
+	int nr;
 
 	if (depth > 64)
 		die("%s: REQUIRES goes in circles", x->name);
-	if (x->dl && !strcmp(x->dl, "UNSUPPORTED"))
+	if (x->type == REPO_SBO && x->dl && !strcmp(x->dl, "UNSUPPORTED"))
 		die("%s doesnt build on this arch, SBo says UNSUPPORTED", x->name);
-	for (tok = strtok_r(req, " \t", &save); tok; tok = strtok_r(NULL, " \t", &save)) {
-		struct cand *v;
+	reqs = req_list(x, &nr);
+	for (int r = 0; r < nr; r++) {
+		char **alts = reqs[r];
+		struct cand *v = NULL;
+		int done = 0, k;
 
-		if (!strcmp(tok, "%README%")) {
+		if (x->type == REPO_SBO && !strcmp(alts[0], "%README%")) {
 			x->readme = 1;
 			continue;
 		}
-		if (planned(p, tok))
-			continue;
-		if (installed_find(in, ni, tok)) {
-			for (int k = 0; k < g_npend; k++)
-				if (!strcmp(g_pend[k]->name, tok))
-					plan_sbo(db, c, in, ni, p, g_pend[k], depth + 1);
-			continue;
+		for (k = 0; alts[k] && !done; k++)
+			done = planned(p, alts[k]);
+		for (k = 0; alts[k] && !done; k++) {
+			if (!installed_find(in, ni, alts[k]))
+				continue;
+			done = 1;
+			for (int q = 0; q < g_npend; q++)
+				if (!strcmp(g_pend[q]->name, alts[k]))
+					plan_deps(db, c, in, ni, p, g_pend[q], depth + 1, 1);
 		}
-		if (!find(db, c, tok, NULL, &v))
-			die("%s needs %s, and no repo has it", x->name, tok);
-		if (v[0].type == REPO_SBO)
-			plan_sbo(db, c, in, ni, p, &v[0], depth + 1);
-		else if (!planned(p, tok))
-			plan_add(p, &v[0]);
+		for (k = 0; alts[k] && !done; k++)
+			if (find(db, c, alts[k], NULL, &v)) {
+				plan_deps(db, c, in, ni, p, &v[0], depth + 1, 1);
+				done = 1;
+			}
+		if (!done)
+			die("%s needs %s%s, and no repo has it", x->name, alts[0], alts[1] ? " (or something like it)" : "");
 	}
-	free(req);
-	if (!planned(p, x->name))
+	free(reqs);
+	if (self && !planned(p, x->name))
 		plan_add(p, x);
 }
 
@@ -236,7 +273,7 @@ int repo_for_install(struct conf *c, const char *root, char **names, int n, int 
 	sqlite3 *db = index_db(c);
 	struct plan p = { 0 };
 	struct inst *in, *have;
-	int ni = installed_load(root ? root : "", &in), nb = 0, nbin = 0;
+	int ni = installed_load(root ? root : "", &in), nb = 0, nbin = 0, asked = 0;
 
 	*builds = NULL;
 	for (int i = 0; i < n; i++) {
@@ -262,16 +299,14 @@ int repo_for_install(struct conf *c, const char *root, char **names, int n, int 
 		}
 		if ((k = choose(name, v, nv, yes)) < 0)
 			exit(130);
-		if (v[k].type == REPO_SBO)
-			plan_sbo(db, c, in, ni, &p, &v[k], 0);
-		else if (!planned(&p, name))
-			plan_add(&p, &v[k]);
+		plan_deps(db, c, in, ni, &p, &v[k], 0, 1);
+		asked++;
 		free(repo);
 	}
 	sqlite3_close(db);
 	for (int i = 0; i < p.n; i++)
 		nb += p.pick[i]->type == REPO_SBO;
-	if (nb || dry) {
+	if (nb || dry || p.n > asked) {
 		for (int i = 0; i < p.n; i++) {
 			struct cand *x = p.pick[i];
 
@@ -292,7 +327,7 @@ int repo_for_install(struct conf *c, const char *root, char **names, int n, int 
 		*files = NULL;
 		return 0;
 	}
-	if (nb && !yes && !ui_confirm(p.n > nb ? "build and install?" : "build?", 1)) {
+	if ((nb || p.n > asked) && !yes && !ui_confirm(nb ? (p.n > nb ? "build and install?" : "build?") : "install them?", 1)) {
 		ui_perm("  say less, nothing changed");
 		exit(1);
 	}
@@ -556,9 +591,11 @@ int repo_for_upgrade(struct conf *c, const char *root, char **names, int n, int 
 		}
 		free(got);
 	}
+	for (int k = 0; k < np; k++)
+		plan_deps(db, c, in, ni, &p, pick[k], 0, 0);
 	for (int k = 0; k < g_npend; k++)
 		if (!planned(&p, g_pend[k]->name))
-			plan_sbo(db, c, in, ni, &p, g_pend[k], 0);
+			plan_deps(db, c, in, ni, &p, g_pend[k], 0, 1);
 	sqlite3_close(db);
 	for (int k = 0; k < p.n; k++) {
 		struct cand *x = p.pick[k];
