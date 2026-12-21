@@ -127,13 +127,28 @@ static void poll_sizes(struct fetch *f)
 	f->rate = (double)rate;
 }
 
+// too long: cut the middle, the end is the part that tells a .txz from its .asc
+static const char *fit(const char *label, int w)
+{
+	static char buf[4][128];
+	static int i;
+	int len = (int)strlen(label), tail;
+	char *b = buf[i++ % 4];
+
+	if (len <= w || w < 12 || w >= (int)sizeof *buf)
+		return label;
+	tail = w / 2;
+	snprintf(b, sizeof *buf, "%.*s..%s", w - tail - 2, label, label + len - tail);
+	return b;
+}
+
 static void show_done(struct fetch *f, int nw)
 {
 	f->shown = 1;
 	if (f->status == FETCH_OK)
-		ui_perm("  + %-*.*s %7s", nw, nw, f->label, ui_size(f->got));
+		ui_perm("  + %-*s %7s", nw, fit(f->label, nw), ui_size(f->got));
 	else if (f->status == FETCH_FAIL && !f->optional)
-		ui_perm("  %s!%s %-*.*s %s%s%s", RED, RST, nw, nw, f->label, RED, f->err, RST);
+		ui_perm("  %s!%s %-*s %s%s%s", RED, RST, nw, fit(f->label, nw), RED, f->err, RST);
 }
 
 int fetch_run(struct fetch *f, int n, int par)
@@ -210,11 +225,11 @@ int fetch_run(struct fetch *f, int n, int par)
 				rate += x->rate;
 				if (x->total > 0) {
 					frac += x->got / x->total;
-					ui_live("  %c %-*.*s %s %7s/%-7s %7s/s", ui_spin(), nw, nw, x->label,
+					ui_live("  %c %-*s %s %7s/%-7s %7s/s", ui_spin(), nw, fit(x->label, nw),
 						ui_bar(x->got / x->total, bw), ui_size(x->got), ui_size(x->total),
 						ui_size(x->rate));
 				} else {
-					ui_live("  %c %-*.*s %s %7s/%-7s %7s/s", ui_spin(), nw, nw, x->label,
+					ui_live("  %c %-*s %s %7s/%-7s %7s/s", ui_spin(), nw, fit(x->label, nw),
 						ui_bar(-1, bw), ui_size(x->got), "?", ui_size(x->rate));
 				}
 			}
