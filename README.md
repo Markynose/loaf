@@ -36,6 +36,8 @@ and a check of the system against the original packages
   -current they also offer what Pat added (only from series you mostly have,
   so no kde/ if you skipped kde/), and after upgrading they ask about whatever
   he dropped thats still installed. a no to the new ones sticks
+- deps loaf installs get remembered as deps. remove what needed them and loaf
+  offers to take them out too, once nothing else needs them
 - `--dry-run` on everything that changes the system
 
 ## building
@@ -97,6 +99,7 @@ builds need a subuid range for whoever builds (/etc/subuid), so
     loaf log                      what loaf changed
     loaf undo                     put the last change back
     loaf check                    look for missing and changed files
+    loaf clean                    drop old downloads and build leftovers
     loaf fix                      reinstall whatever check found broken
     loaf new-configs              go through .new config files
     loaf owns /usr/bin/foo        which installed package a file came from

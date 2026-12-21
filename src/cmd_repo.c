@@ -8,9 +8,11 @@
 
 struct cand {
 	char *repo, *url, *file, *loc, *ver, *build, *fpr, *name, *req, *dl, *md5, *have, *newbuild;
-	int type, priority, gpg, readme, repack;
+	int type, priority, gpg, readme, repack, asked;
 	long long csize;
 };
+
+static int *g_dep, g_ndep;
 
 static char *col(sqlite3_stmt *st, int i)
 {
@@ -54,6 +56,7 @@ static int find(sqlite3 *db, struct conf *c, const char *name, const char *repo,
 		x->name = xstrdup(name);
 		x->readme = 0;
 		x->repack = 0;
+		x->asked = 0;
 		x->have = x->newbuild = NULL;
 		if (x->type == REPO_SBO && x->loc) {
 			char *sl = strrchr(x->loc, '/');
@@ -311,6 +314,7 @@ int repo_for_install(struct conf *c, const char *root, char **names, int n, int 
 		}
 		if ((k = choose(name, v, nv, yes)) < 0)
 			exit(130);
+		v[k].asked = 1;
 		plan_deps(db, c, in, ni, &p, &v[k], 0, 1);
 		asked++;
 		free(repo);
@@ -363,9 +367,12 @@ int repo_for_install(struct conf *c, const char *root, char **names, int n, int 
 		*files = xmalloc(p.n * sizeof **files);
 		*repos = xmalloc(p.n * sizeof **repos);
 		*builds = xmalloc(p.n * sizeof **builds);
+		g_dep = xmalloc((p.n + 1) * sizeof *g_dep);
+		g_ndep = p.n;
 		for (int i = 0, b = 0, sb = 0; i < p.n; i++) {
 			struct cand *x = p.pick[i];
 
+			g_dep[i] = !x->asked;
 			(*repos)[i] = x->repo;
 			(*files)[i] = NULL;
 			(*builds)[i] = NULL;
@@ -555,6 +562,11 @@ static void decline(const char *root, struct cand **v, int n)
 		fclose(f);
 	}
 	free(path);
+}
+
+int repo_is_dep(int i)
+{
+	return g_dep && i >= 0 && i < g_ndep && g_dep[i];
 }
 
 static char **g_gone;
@@ -791,8 +803,10 @@ int repo_for_upgrade(struct conf *c, const char *root, char **names, int n, int 
 			ui_perm("  %sa real run asks about those %d, %s%s", DIM, nfresh, ui_size(fs * 1024.0), RST);
 		} else if (yes || ui_confirm("install the new ones?", 1)) {
 			for (int k = 0; k < nfresh; k++)
-				if (!planned(&p, fresh[k]->name))
+				if (!planned(&p, fresh[k]->name)) {
+					fresh[k]->asked = 1;
 					plan_deps(db_reopen(c), c, in, ni, &p, fresh[k], 0, 1);
+				}
 		} else {
 			decline(root, fresh, nfresh);
 			ui_perm("  %sok, they wont be offered again. loaf install NAME still works%s", DIM, RST);
@@ -857,7 +871,10 @@ int repo_for_upgrade(struct conf *c, const char *root, char **names, int n, int 
 		*files = xmalloc(nall * sizeof **files);
 		*repos = xmalloc(nall * sizeof **repos);
 		*builds = xmalloc(nall * sizeof **builds);
+		g_dep = xmalloc((nall + 1) * sizeof *g_dep);
+		g_ndep = nall;
 		for (int i = 0; i < nall; i++) {
+			g_dep[i] = !all[i]->have && !all[i]->asked && i >= np;
 			(*repos)[i] = all[i]->repo;
 			(*files)[i] = bin[i];
 			(*builds)[i] = NULL;
@@ -935,4 +952,84 @@ char **repo_fetch_exact(struct conf *c, char **fulls, int n)
 		out[at[k]] = got[k];
 	free(pick), free(at), free(got);
 	return out;
+}
+
+static int in_list(char **v, int n, const char *name)
+{
+	for (int i = 0; i < n; i++)
+		if (!strcmp(v[i], name))
+			return 1;
+	return 0;
+}
+
+// packages that only came in as deps, that nothing installed needs anymore (and what only those needed)
+int repo_orphans(struct conf *c, const char *root, sqlite3 *state, char ***out)
+{
+	sqlite3_stmt *st;
+	sqlite3 *db;
+	struct inst *in;
+	char **dep = NULL, **gone = NULL;
+	int ndep = 0, ngone = 0, ni, more = 1;
+
+	*out = NULL;
+	if (!c->db || access(c->db, R_OK) != 0)
+		return 0;
+	ni = installed_load(root ? root : "", &in);
+	st = db_prep(state, "SELECT name FROM installed WHERE reason = 2");
+	while (sqlite3_step(st) == SQLITE_ROW) {
+		const char *nm = (const char *)sqlite3_column_text(st, 0);
+
+		if (installed_find(in, ni, nm)) {
+			dep = xrealloc(dep, (ndep + 1) * sizeof *dep);
+			dep[ndep++] = xstrdup(nm);
+		}
+	}
+	sqlite3_finalize(st);
+	if (!ndep)
+		return 0;
+	db = index_db(c);
+	while (more) {
+		char **need = NULL;
+		int nneed = 0;
+
+		more = 0;
+		for (int i = 0; i < ni; i++) {
+			struct cand *v;
+			int nv;
+
+			if (in_list(gone, ngone, in[i].name))
+				continue;
+			nv = find(db, c, in[i].name, NULL, &v);
+			for (int k = 0; k < nv; k++) {
+				char ***reqs;
+				int nr;
+
+				if (v[k].type == REPO_SBO ? strcmp(tag_of(in[i].build), "_SBo")
+							  : !v[k].build || strcmp(tag_of(v[k].build), tag_of(in[i].build)))
+					continue;
+				reqs = req_list(&v[k], &nr);
+				for (int r = 0; r < nr; r++)
+					for (int a = 0; reqs[r][a]; a++) {
+						need = xrealloc(need, (nneed + 1) * sizeof *need);
+						need[nneed++] = reqs[r][a];
+					}
+				break;
+			}
+		}
+		for (int d = 0; d < ndep; d++)
+			if (!in_list(gone, ngone, dep[d]) && !in_list(need, nneed, dep[d])) {
+				gone = xrealloc(gone, (ngone + 1) * sizeof *gone);
+				gone[ngone++] = dep[d];
+				more = 1;
+			}
+		free(need);
+	}
+	sqlite3_close(db);
+	for (int g = 0; g < ngone; g++) {
+		struct inst *x = installed_find(in, ni, gone[g]);
+
+		gone[g] = xstrdup(x->full);
+	}
+	*out = gone;
+	return ngone;
 }

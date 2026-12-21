@@ -166,6 +166,7 @@ void removed_pkg_free(struct removed_pkg *p);
 sqlite3 *state_open(const char *root);
 void state_record(sqlite3 *db, const struct installed_pkg *p, const char *repo, int reason);
 void state_forget(sqlite3 *db, const char *shortname);
+int state_reason(sqlite3 *db, const char *name);
 
 int txn_begin(sqlite3 *db, const char *cmd);
 void txn_op(sqlite3 *db, int txn, const char *op, const char *old, const char *new_, const char *oldfile,
@@ -200,6 +201,10 @@ int repo_for_upgrade(struct conf *c, const char *root, char **names, int n, int 
 		     char ***files, char ***repos, struct sbo ***builds);
 int libscan(const char *root, char ***names);
 int repo_gone(char ***names);
+int repo_is_dep(int i);
+int repo_orphans(struct conf *c, const char *root, sqlite3 *state, char ***out);
+long long sbo_clean(int dry);
+int cmd_clean(struct conf *c, int argc, char **argv);
 char *sbo_tarball_build(const char *tarball, const char *name);
 int sbo_repack(const char *name, const char *arch, const char *download);
 int cmd_undo(struct conf *c, int argc, char **argv);

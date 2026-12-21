@@ -3,6 +3,7 @@
 #include <archive.h>
 #include <archive_entry.h>
 #include <dirent.h>
+#include <ftw.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -484,4 +485,66 @@ int sbo_repack(const char *name, const char *arch, const char *download)
 	}
 	free(dl);
 	return hit;
+}
+
+static long long g_du;
+
+static int du_one(const char *p, const struct stat *sb, int type, struct FTW *f)
+{
+	(void)p, (void)f;
+	if (type == FTW_F)
+		g_du += sb->st_size;
+	return 0;
+}
+
+// the build caches of whoever builds: the caller (LOAF_BUILDER or me) and pkgbuild if it exists
+long long sbo_clean(int dry)
+{
+	static const char *const dirs[] = { "sbo", "src", "out", "tmp" };
+	struct who v[2];
+	struct passwd *pw;
+	const char *b = getenv("LOAF_BUILDER");
+	long long total = 0;
+	int n = 0;
+
+	if (geteuid() != 0 && (pw = getpwuid(geteuid())))
+		v[n++] = who_from(pw);
+	else if (b && atol(b) > 0 && (pw = getpwuid((uid_t)atol(b))))
+		v[n++] = who_from(pw);
+	if (geteuid() == 0 && (pw = getpwnam("pkgbuild")))
+		v[n++] = who_from(pw);
+	for (int i = 0; i < n; i++) {
+		int p[2], st;
+		pid_t pid;
+
+		if (pipe(p) < 0)
+			continue;
+		fflush(stdout);
+		if ((pid = fork()) == 0) {
+			close(p[0]);
+			become(&v[i]);
+			g_du = 0;
+			for (size_t k = 0; k < sizeof dirs / sizeof *dirs; k++) {
+				char *d = xasprintf("%s/.cache/loaf/%s", v[i].home, dirs[k]);
+
+				nftw(d, du_one, 16, FTW_PHYS);
+				if (!dry)
+					wipe(d);
+				free(d);
+			}
+			if (write(p[1], &g_du, sizeof g_du) != sizeof g_du)
+				_exit(1);
+			_exit(0);
+		}
+		close(p[1]);
+		if (pid > 0) {
+			long long got = 0;
+
+			if (read(p[0], &got, sizeof got) == sizeof got)
+				total += got;
+			waitpid(pid, &st, 0);
+		}
+		close(p[0]);
+	}
+	return total;
 }

@@ -1,5 +1,6 @@
 #include "loaf.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -282,7 +283,7 @@ int cmd_install(struct conf *c, int argc, char **argv)
 			continue;
 		}
 		op(state, have ? "upgrade" : "install", have ? have->full : NULL, res.shortname, oldfile, cli.args[i]);
-		state_record(state, &res, repos ? repos[i] : NULL, 1);
+		state_record(state, &res, repos ? repos[i] : NULL, named && repo_is_dep(i) ? 2 : 1);
 		show_installed(&res, NULL);
 		installed_pkg_free(&res);
 		free(oldfile);
@@ -345,6 +346,36 @@ int cmd_remove(struct conf *c, int argc, char **argv)
 		show_output(res.douninst_output);
 		ui_perm("  - %s  %s%zu files deleted%s", res.shortname, DIM, res.nfiles, RST);
 		removed_pkg_free(&res);
+	}
+	if (state && !ui_interrupted()) {
+		char **orphan;
+		int n = repo_orphans(c, o.root, state, &orphan);
+
+		if (n) {
+			ui_perm("  %s!%s these only came in as deps and nothing needs them now:", YEL, RST);
+			for (int k = 0; k < n; k++)
+				ui_perm("    %s", orphan[k]);
+			if (cli.yes || !ui_confirm("remove them too?", 0)) {
+				ui_perm("  %sleft as is%s", DIM, RST);
+			} else {
+				for (int k = 0; k < n && !ui_interrupted(); k++) {
+					char *oldfile = keep_for_undo(o.root, orphan[k]);
+					struct removed_pkg res;
+
+					if (pkg_remove(&o, orphan[k], &res)) {
+						free(oldfile);
+						failed++;
+						continue;
+					}
+					op(state, "remove", res.shortname, NULL, oldfile, NULL);
+					free(oldfile);
+					state_forget(state, res.shortname);
+					show_output(res.douninst_output);
+					ui_perm("  - %s  %s%zu files deleted%s", res.shortname, DIM, res.nfiles, RST);
+					removed_pkg_free(&res);
+				}
+			}
+		}
 	}
 	return finish(state, failed);
 }
@@ -518,9 +549,14 @@ int cmd_upgrade(struct conf *c, int argc, char **argv)
 		}
 		op(state, old ? "upgrade" : "install", old, res.shortname, old ? oldfile : NULL, cli.args[i]);
 		free(oldfile);
-		if (old)
-			state_forget(state, old);
-		state_record(state, &res, repos ? repos[i] : NULL, 1);
+		{
+			int reason = old ? state_reason(state, res.name) : 0;
+
+			if (old)
+				state_forget(state, old);
+			state_record(state, &res, repos ? repos[i] : NULL,
+				     reason ? reason : named && repo_is_dep(i) ? 2 : 1);
+		}
 		show_installed(&res, old && strcmp(old, res.shortname) ? old : NULL);
 		installed_pkg_free(&res);
 		free(old);
@@ -570,4 +606,99 @@ int cmd_upgrade(struct conf *c, int argc, char **argv)
 			offer_rebuild(c, &cli, o.root);
 		return rc;
 	}
+}
+
+static long long files_size(const char *dir, sqlite3 *state, int dry, int *n)
+{
+	sqlite3_stmt *st = state ? db_prep(state, "SELECT 1 FROM txn_op WHERE oldfile = ?1"
+						  " AND txn IN (SELECT id FROM txn ORDER BY id DESC LIMIT 5)") : NULL;
+	long long total = 0;
+	struct dirent *e;
+	DIR *d = opendir(dir);
+
+	if (!d) {
+		if (st)
+			sqlite3_finalize(st);
+		return 0;
+	}
+	while ((e = readdir(d))) {
+		char *p = xasprintf("%s/%s", dir, e->d_name);
+		struct stat sb;
+		int keep = 0;
+
+		if (e->d_name[0] == '.' || lstat(p, &sb) < 0) {
+			free(p);
+			continue;
+		}
+		if (S_ISDIR(sb.st_mode)) {
+			total += files_size(p, state, dry, n);
+			free(p);
+			continue;
+		}
+		if (st) {
+			sqlite3_bind_text(st, 1, p, -1, SQLITE_STATIC);
+			keep = sqlite3_step(st) == SQLITE_ROW;
+			sqlite3_reset(st);
+		}
+		if (!keep) {
+			total += sb.st_size;
+			(*n)++;
+			if (!dry)
+				unlink(p);
+		}
+		free(p);
+	}
+	closedir(d);
+	if (st)
+		sqlite3_finalize(st);
+	return total;
+}
+
+int cmd_clean(struct conf *c, int argc, char **argv)
+{
+	struct cli cli;
+	struct install_opts o;
+	sqlite3 *state;
+	char *pk;
+	long long sys, build;
+	int n = 0, m = 0;
+
+	parse(argc, argv, &cli, "loaf clean [-y] [-n|--dry-run]", 1);
+	if (cli.nargs || cli.reinstall || cli.install_new || cli.rebuild)
+		die("usage: loaf clean [-y] [-n|--dry-run]");
+	if (!c->cache)
+		die("clean needs a config, see %s", DEFAULT_CONF);
+	if (!(state = prepare(&cli, &o))) {
+		char *p = xasprintf("%s/var/lib/loaf/state.db", o.root ? o.root : "");
+
+		if (sqlite3_open_v2(p, &state, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+			sqlite3_close(state);
+			state = NULL;
+		}
+		free(p);
+	}
+	pk = xasprintf("%s/packages", c->cache);
+	sys = files_size(pk, state, 1, &n);
+	build = sbo_clean(1);
+	ui_perm("  %d downloaded package%s and SlackBuild tarball%s, %s  %s(not what the last 5 transactions undo to)%s",
+		n, n == 1 ? "" : "s", n == 1 ? "" : "s", ui_size((double)sys), DIM, RST);
+	ui_perm("  build trees, sources and finished builds in ~/.cache/loaf, %s  %s(logs stay)%s", ui_size((double)build),
+		DIM, RST);
+	if (!sys && !build) {
+		ui_perm("  say less, nothing to clean");
+		return 0;
+	}
+	if (cli.dry) {
+		ui_perm("  %sdry run, nothing deleted%s", DIM, RST);
+		return 0;
+	}
+	if (!cli.yes && !ui_confirm("delete all that?", 1)) {
+		ui_perm("  say less, nothing deleted");
+		return 1;
+	}
+	files_size(pk, state, 0, &m);
+	sbo_clean(0);
+	ui_perm("  + freed %s", ui_size((double)(sys + build)));
+	sqlite3_close(state);
+	return 0;
 }

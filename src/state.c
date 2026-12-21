@@ -138,3 +138,16 @@ void state_forget(sqlite3 *db, const char *shortname)
 	sqlite3_finalize(st);
 	db_exec(db, "COMMIT");
 }
+
+// 1 asked for, 2 came in as a dependency, 0 when loaf doesnt know the package
+int state_reason(sqlite3 *db, const char *name)
+{
+	sqlite3_stmt *st = db_prep(db, "SELECT reason FROM installed WHERE name = ?1");
+	int r = 0;
+
+	sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
+	if (sqlite3_step(st) == SQLITE_ROW)
+		r = sqlite3_column_int(st, 0);
+	sqlite3_finalize(st);
+	return r;
+}

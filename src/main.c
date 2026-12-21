@@ -27,6 +27,7 @@ static const struct {
 	{ "new-configs", cmd_newconf },
 	{ "owns", cmd_owns },
 	{ "provides", cmd_provides },
+	{ "clean", cmd_clean },
 };
 
 static int usage(FILE *o, int rc)
@@ -55,6 +56,7 @@ static int usage(FILE *o, int rc)
 	      "                           look for missing, changed and broken things. changes nothing\n"
 	      "  fix [-y]                 reinstall whatever check found broken, as one undoable change\n"
 	      "  new-configs              go through .new config files: keep, overwrite, diff\n"
+	      "  clean [-y] [-n]          delete downloaded packages and build leftovers loaf doesnt need\n"
 	      "  owns PATH...             which installed package a file came from\n"
 	      "  provides FILE            which package in the repos has a file, like libfoo.so.3\n"
 	      "\n"
@@ -91,7 +93,11 @@ static int needs_root(const char *cmd, struct conf *c, int argc, char **argv)
 
 	if (geteuid() == 0)
 		return 0;
-	if (!strcmp(cmd, "update") || !strcmp(cmd, "key")) {
+	if (!strcmp(cmd, "clean"))
+		for (i = 1; i < argc; i++)
+			if (!strcmp(argv[i], "-n") || !strcmp(argv[i], "--dry-run"))
+				return 0;
+	if (!strcmp(cmd, "update") || !strcmp(cmd, "key") || !strcmp(cmd, "clean")) {
 		char *db = xstrdup(c->db);
 		int ok = writable(dirname(db)) && writable(c->cache) && writable(c->gnupg);
 
